@@ -1,0 +1,25 @@
+# Backstage catalog descriptor. Discovered automatically -- the portal's GitHub provider reads
+# catalog-info.yaml from the default branch of every repo the tnoff-backstage App can see.
+# github.com/project-slug is derived by the portal from the location this file was fetched from.
+#
+# Fork-only file: upstream (thanos-io/objstore) has no such file, so adding it cannot conflict when
+# upstream is taken.
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: objstore
+  description: >-
+    Fork of thanos-io/objstore with an OCI resource-principal provider and an optional namespace, so
+    Loki, Mimir and Tempo can write to Oracle Object Storage with the pod's federated identity instead
+    of an rclone S3 gateway sidecar (tnoff/docker-apps#1945). A Go library with no runtime of its own.
+  annotations:
+    backstage.io/techdocs-ref: dir:.
+  tags:
+    - go
+    - fork
+spec:
+  type: library
+  owner: group:default/admin
+  lifecycle: experimental
+  dependsOn:
+    - component:default/github-workflows

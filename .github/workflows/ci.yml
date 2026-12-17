@@ -1,0 +1,121 @@
+name: CI
+
+# Pull-request checks, shaped like the rest of the fleet (see tnoff/s3-client): one `changes` job decides what
+# runs, the secret scan always runs, and `CI result` is the one context the branch ruleset requires. The test job
+# is Go: upstream's own workflows are removed in this fork, and its cloud-provider tests need credentials.
+
+on:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+
+  # Allow-list of paths. MUST stay a job-level `if:` below, never a workflow-level `paths:` filter: a required
+  # check that never reports blocks the PR forever, where a skipped job scores as success.
+  changes:
+    name: Detect what changed
+    runs-on: ubuntu-26.04
+    outputs:
+      tests: ${{ steps.filter.outputs.tests }}
+      workflows: ${{ steps.filter.outputs.workflows }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Filter
+        id: filter
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --quiet origin "${BASE_REF}"
+          FILES="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+          echo "changed files:"
+          printf '%s\n' "${FILES}" | sed -n 's/^/  /p'
+
+          flag() {
+            local name="$1" pattern="$2" value=false
+            if [ -z "${FILES}" ] || printf '%s\n' "${FILES}" | grep -qE "${pattern}"; then
+              value=true
+            fi
+            echo "${name}: ${value}"
+            echo "${name}=${value}" >> "$GITHUB_OUTPUT"
+          }
+          flag tests '(\.go$|^go\.(mod|sum)$|^\.go-version$|^\.github/)'
+          flag workflows '^\.github/'
+
+  checks:
+    name: Secrets and workflow contracts
+    needs: changes
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Scan for secrets
+        uses: tnoff/github-workflows/actions/trufflehog@be837b32597f9024bac434524b8e1c2dd7264fb8  # action-trufflehog-v1.0.0
+
+      - name: Check workflow contracts
+        if: needs.changes.outputs.workflows == 'true'
+        uses: tnoff/github-workflows/actions/check-workflow-contracts@be837b32597f9024bac434524b8e1c2dd7264fb8  # action-check-workflow-contracts-v1.0.0
+
+  test:
+    name: Go build and tests
+    needs: changes
+    if: needs.changes.outputs.tests == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: .go-version
+          cache: true
+
+      # Only what this fork touches and needs no cloud credentials for: the whole module must build, the OCI
+      # provider and the root package carry the tests. Upstream's other providers run against real clouds.
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./providers/oci/ .
+
+      - name: Test
+        run: go test -count=1 ./providers/oci/ .
+
+  result:
+    name: CI result
+    # The stable name for the branch ruleset to require; see tnoff/s3-client ci.yml for why it is not the jobs.
+    if: always()
+    needs: [changes, checks, test]
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Summarise
+        run: |
+          echo "changes: ${{ needs.changes.result }}"
+          echo "checks:  ${{ needs.checks.result }}"
+          echo "test:    ${{ needs.test.result }}"
+
+      - name: Fail if any job failed
+        # `skipped` is allowed: a PR that touches no Go skips the tests.
+        if: >-
+          needs.changes.result == 'failure' || needs.changes.result == 'cancelled' ||
+          needs.checks.result == 'failure' || needs.checks.result == 'cancelled' ||
+          needs.test.result == 'failure' || needs.test.result == 'cancelled'
+        run: |
+          echo "::error::One or more CI jobs did not pass."
+          exit 1
