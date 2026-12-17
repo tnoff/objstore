@@ -21,6 +21,12 @@ Provider docs are the OCI section of the upstream README.
 `main` is upstream plus fork-only files (this site, `catalog-info.yaml`, the workflows). Code changes live on
 feature branches and stay free of fork-only files so they can be offered upstream.
 
+`loki-grafana-base` is a second line, not a feature branch: it is `grafana/objstore@b5d3b766` (the commit
+Loki, and likely Mimir, pin with a `replace`, which diverged from thanos and adds `GetAndReplace`) plus the same
+OCI changes without the conditional uploads, whose API differs there. The Loki fork's `go.mod` points at it by
+commit. It has no fork-only files and no CI of its own; its OCI tests run on `main`'s CI only once copied, so run
+`go test ./providers/oci/ .` on it by hand before moving the pin.
+
 ## CI
 
 `ci.yml` builds, vets and tests the OCI provider and the root package. The cloud-provider tests in upstream
