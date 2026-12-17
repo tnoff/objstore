@@ -1,0 +1,8 @@
+site_name: 'objstore'
+site_description: 'Fork of thanos-io/objstore with an OCI resource-principal provider'
+
+nav:
+  - Home: index.md
+
+plugins:
+  - techdocs-core
