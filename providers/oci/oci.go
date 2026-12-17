@@ -36,6 +36,10 @@ const (
 	instancePrincipalConfigProvider   = Provider("instance-principal")
 	rawConfigProvider                 = Provider("raw")
 	okeWorkloadIdentityConfigProvider = Provider("oke-workload-identity")
+	// resourcePrincipalConfigProvider signs with an OCI resource principal whose session token (RPST) and
+	// private key are files, named by the OCI_RESOURCE_PRINCIPAL_* environment variables, that something
+	// else (a sidecar) keeps refreshed. The SDK re-reads the token file whenever the cached one expires.
+	resourcePrincipalConfigProvider = Provider("resource-principal")
 )
 
 var DefaultConfig = Config{
@@ -71,12 +75,15 @@ type HTTPConfig struct {
 
 // Config stores the configuration for oci bucket.
 type Config struct {
-	Provider             string     `yaml:"provider"`
-	Bucket               string     `yaml:"bucket"`
-	Compartment          string     `yaml:"compartment_ocid"`
-	Tenancy              string     `yaml:"tenancy_ocid"`
-	User                 string     `yaml:"user_ocid"`
-	Region               string     `yaml:"region"`
+	Provider    string `yaml:"provider"`
+	Bucket      string `yaml:"bucket"`
+	Compartment string `yaml:"compartment_ocid"`
+	Tenancy     string `yaml:"tenancy_ocid"`
+	User        string `yaml:"user_ocid"`
+	Region      string `yaml:"region"`
+	// Namespace is the Object Storage namespace. Optional: when empty it is looked up, which needs a
+	// permission (read objectstorage-namespaces) that a bucket-scoped policy does not grant.
+	Namespace            string     `yaml:"namespace"`
 	Fingerprint          string     `yaml:"fingerprint"`
 	PrivateKey           string     `yaml:"privatekey"`
 	Passphrase           string     `yaml:"passphrase"`
@@ -220,12 +227,12 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader) (err erro
 
 // Exists checks if the given object exists in the bucket.
 func (b *Bucket) Exists(ctx context.Context, name string) (bool, error) {
-	_, err := getObject(ctx, *b, name, "")
+	_, err := headObject(ctx, *b, name)
 	if err != nil {
 		if b.IsObjNotFoundErr(err) {
 			return false, nil
 		}
-		return false, errors.Wrapf(err, "cannot get OCI object '%s'", name)
+		return false, errors.Wrapf(err, "cannot get OCI object attributes %q", name)
 	}
 	return true, nil
 }
@@ -266,9 +273,12 @@ func (b *Bucket) IsAccessDeniedErr(err error) bool {
 
 // ObjectSize returns the size of the specified object.
 func (b *Bucket) ObjectSize(ctx context.Context, name string) (uint64, error) {
-	response, err := getObject(ctx, *b, name, "")
+	response, err := headObject(ctx, *b, name)
 	if err != nil {
 		return 0, err
+	}
+	if response.ContentLength == nil {
+		return 0, errors.Errorf("OCI HeadObject response for %q has no content length", name)
 	}
 	return uint64(*response.ContentLength), nil
 }
@@ -280,14 +290,18 @@ func (b *Bucket) Close() error {
 
 // Attributes returns information about the specified object.
 func (b *Bucket) Attributes(ctx context.Context, name string) (objstore.ObjectAttributes, error) {
-	response, err := getObject(ctx, *b, name, "")
+	response, err := headObject(ctx, *b, name)
 	if err != nil {
 		return objstore.ObjectAttributes{}, err
 	}
-	return objstore.ObjectAttributes{
-		Size:         *response.ContentLength,
-		LastModified: response.LastModified.Time,
-	}, nil
+	if response.ContentLength == nil {
+		return objstore.ObjectAttributes{}, errors.Errorf("OCI HeadObject response for %q has no content length", name)
+	}
+	attrs := objstore.ObjectAttributes{Size: *response.ContentLength}
+	if response.LastModified != nil {
+		attrs.LastModified = response.LastModified.Time
+	}
+	return attrs, nil
 }
 
 // createBucket creates bucket.
@@ -354,6 +368,11 @@ func NewBucket(logger log.Logger, ociConfig []byte, wrapRoundtripper func(http.R
 		if err != nil {
 			return nil, errors.Wrapf(err, "unable to create OKE workload identity config provider")
 		}
+	case resourcePrincipalConfigProvider:
+		configurationProvider, err = newResourcePrincipalConfigurationProvider(config.Region)
+		if err != nil {
+			return nil, errors.Wrapf(err, "unable to create OCI resource principal config provider")
+		}
 	default:
 		return nil, fmt.Errorf("unsupported OCI provider: %s", provider)
 	}
@@ -378,10 +397,13 @@ func NewBucket(logger log.Logger, ociConfig []byte, wrapRoundtripper func(http.R
 
 	requestMetadata := getRequestMetadata(config.MaxRequestRetries, config.RequestRetryInterval)
 
-	level.Info(logger).Log("msg", "getting namespace, it might take some time")
-	namespace, err := getNamespace(client, requestMetadata)
-	if err != nil {
-		return nil, err
+	namespace := &config.Namespace
+	if config.Namespace == "" {
+		level.Info(logger).Log("msg", "getting namespace, it might take some time")
+		namespace, err = getNamespace(client, requestMetadata)
+		if err != nil {
+			return nil, err
+		}
 	}
 	level.Debug(logger).Log("msg", fmt.Sprintf("Oracle Cloud Infrastructure tenancy namespace: %s", *namespace))
 
@@ -434,4 +456,15 @@ func NewTestBucket(t testing.TB) (objstore.Bucket, func(), error) {
 
 func (b *Bucket) GetAndReplace(ctx context.Context, name string, f func(io.ReadCloser) (io.ReadCloser, error)) error {
 	panic("unimplemented: OCI.GetAndReplace")
+}
+
+// newResourcePrincipalConfigurationProvider returns a resource principal provider (RPST version 2.2). The
+// OCI_RESOURCE_PRINCIPAL_VERSION, _RPST and _PRIVATE_PEM environment variables must be set; the RPST and
+// the PEM may be absolute file paths, in which case the token file is re-read as it is replaced. A non-empty
+// region overrides OCI_RESOURCE_PRINCIPAL_REGION, which is otherwise required.
+func newResourcePrincipalConfigurationProvider(region string) (common.ConfigurationProvider, error) {
+	if region != "" {
+		return auth.ResourcePrincipalConfigurationProviderForRegion(common.StringToRegion(region))
+	}
+	return auth.ResourcePrincipalConfigurationProvider()
 }
