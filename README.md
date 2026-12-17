@@ -171,6 +171,7 @@ Providers with conditional write support include:
 - Google Cloud Storage ([cloud provider documentation](https://cloud.google.com/storage/docs/request-preconditions)))
 - Azure Storage Buckets ([cloud provider documentation](https://learn.microsoft.com/en-us/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations))
 - S3 ([cloud provider documentation](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)). `IfNotMatch` is currently not supported by AWS.
+- Oracle Cloud Infrastructure Object Storage ([cloud provider documentation](https://docs.oracle.com/en-us/iaas/api/#/en/objectstorage/20160918/Object/PutObject)). `IfNotMatch` is not supported because OCI only accepts `*` for `If-None-Match` on `PutObject`; conditional uploads are limited to 50 GiB.
 - Local Filesystem (for testing and demos). Only supported by filesystems with extended attribute (`xattr`) support.
 
 ##### S3
@@ -677,7 +678,7 @@ prefix: ""
 
 ### Oracle Cloud Infrastructure Object Storage
 
-To configure Oracle Cloud Infrastructure (OCI) Object Storage as a Thanos Object Store, you need to provide appropriate authentication credentials to your OCI tenancy. The OCI object storage client implementation for Thanos supports default keypair, instance principal, and OKE workload identity authentication.
+To configure Oracle Cloud Infrastructure (OCI) Object Storage as a Thanos Object Store, you need to provide appropriate authentication credentials to your OCI tenancy. The OCI object storage client implementation for Thanos supports default keypair, instance principal, OKE workload identity, and resource principal authentication.
 
 #### API Signing Key
 
@@ -758,6 +759,24 @@ prefix: ""
 ```
 
 The `bucket` and `region` fields are required. The `region` field identifies the bucket region.
+
+#### Resource Principal Provider
+
+Signs with an OCI resource principal (RPST version 2.2) that something else keeps fresh, for example a sidecar that exchanges a Kubernetes ServiceAccount token for a session token. It is meant for clusters where instance principal is too coarse (it is per node) and OKE workload identity is unavailable (it needs an enhanced cluster).
+
+The token and key come from the standard SDK environment variables: `OCI_RESOURCE_PRINCIPAL_VERSION=2.2`, `OCI_RESOURCE_PRINCIPAL_RPST` (the session token, or an absolute path to a file holding it), `OCI_RESOURCE_PRINCIPAL_PRIVATE_PEM` (the key, or an absolute path) and, unless `region` is set in the config, `OCI_RESOURCE_PRINCIPAL_REGION`. When these are file paths the token file is read again whenever the cached token is about to expire, so replacing the file is enough to rotate.
+
+```yaml
+type: OCI
+config:
+  provider: "resource-principal"
+  bucket: ""
+  region: ""                      // Optional if OCI_RESOURCE_PRINCIPAL_REGION is set.
+  namespace: ""                   // Optional Object Storage namespace. Set it when the principal's policy does not allow reading the namespace, which is otherwise looked up at start-up.
+prefix: ""
+```
+
+The `bucket` is required. The principal needs object permissions on the bucket; no bucket-level or namespace-level permission is needed when `namespace` is set.
 
 ##### HuaweiCloud OBS
 

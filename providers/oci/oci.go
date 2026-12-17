@@ -29,6 +29,16 @@ import (
 // DirDelim is the delimiter used to model a directory structure in an object store bucket.
 const DirDelim = "/"
 
+// OCI PutObject supports objects up to 50 GiB. Conditional writes cannot use
+// multipart uploads because the OCI SDK applies the conditions to each part.
+const maxConditionalUploadSize int64 = 50 << 30
+
+var (
+	errConditionInvalid          = errors.New("invalid condition: OCI supports ETag object versions")
+	errConditionalUploadTooLarge = errors.New("conditional OCI upload exceeds the 50 GiB PutObject limit")
+	errMissingContentLength      = errors.New("OCI HeadObject response has no content length")
+)
+
 type Provider string
 
 const (
@@ -36,6 +46,10 @@ const (
 	instancePrincipalConfigProvider   = Provider("instance-principal")
 	rawConfigProvider                 = Provider("raw")
 	okeWorkloadIdentityConfigProvider = Provider("oke-workload-identity")
+	// resourcePrincipalConfigProvider signs with an OCI resource principal whose session token (RPST) and
+	// private key are files, named by the OCI_RESOURCE_PRINCIPAL_* environment variables, that something
+	// else (a sidecar) keeps refreshed. The SDK re-reads the token file whenever the cached one expires.
+	resourcePrincipalConfigProvider = Provider("resource-principal")
 )
 
 var DefaultConfig = Config{
@@ -71,12 +85,15 @@ type HTTPConfig struct {
 
 // Config stores the configuration for oci bucket.
 type Config struct {
-	Provider             string     `yaml:"provider"`
-	Bucket               string     `yaml:"bucket"`
-	Compartment          string     `yaml:"compartment_ocid"`
-	Tenancy              string     `yaml:"tenancy_ocid"`
-	User                 string     `yaml:"user_ocid"`
-	Region               string     `yaml:"region"`
+	Provider    string `yaml:"provider"`
+	Bucket      string `yaml:"bucket"`
+	Compartment string `yaml:"compartment_ocid"`
+	Tenancy     string `yaml:"tenancy_ocid"`
+	User        string `yaml:"user_ocid"`
+	Region      string `yaml:"region"`
+	// Namespace is the Object Storage namespace. Optional: when empty it is looked up, which needs a
+	// permission (read objectstorage-namespaces) that a bucket-scoped policy does not grant.
+	Namespace            string     `yaml:"namespace"`
 	Fingerprint          string     `yaml:"fingerprint"`
 	PrivateKey           string     `yaml:"privatekey"`
 	Passphrase           string     `yaml:"passphrase"`
@@ -200,24 +217,35 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 	if err := objstore.ValidateUploadOptions(b.SupportedObjectUploadOptions(), opts...); err != nil {
 		return err
 	}
+	uploadOptions := objstore.ApplyObjectUploadOptions(opts...)
+
+	uploadRequest := transfer.UploadRequest{
+		NamespaceName:                       &b.namespace,
+		BucketName:                          &b.name,
+		ObjectName:                          &name,
+		EnableMultipartChecksumVerification: common.Bool(true),
+		ObjectStorageClient:                 b.client,
+		RequestMetadata:                     b.requestMetadata,
+	}
+
+	if err := applyUploadConditions(&uploadRequest, uploadOptions); err != nil {
+		return err
+	}
+
+	if uploadOptions.ContentType != "" {
+		uploadRequest.ContentType = &uploadOptions.ContentType
+	}
+
+	if uploadRequest.IfMatch != nil || uploadRequest.IfNoneMatch != nil {
+		return b.uploadConditionally(ctx, r, uploadRequest)
+	}
+
 	req := transfer.UploadStreamRequest{
-		UploadRequest: transfer.UploadRequest{
-			NamespaceName:                       common.String(b.namespace),
-			BucketName:                          common.String(b.name),
-			ObjectName:                          &name,
-			EnableMultipartChecksumVerification: common.Bool(true), // TODO: should we check?
-			ObjectStorageClient:                 b.client,
-			RequestMetadata:                     b.requestMetadata,
-		},
-		StreamReader: r,
+		UploadRequest: uploadRequest,
+		StreamReader:  r,
 	}
 	if b.partSize > 0 {
 		req.UploadRequest.PartSize = &b.partSize
-	}
-
-	uploadOptions := objstore.ApplyObjectUploadOptions(opts...)
-	if uploadOptions.ContentType != "" {
-		req.UploadRequest.ContentType = &uploadOptions.ContentType
 	}
 
 	uploadManager := transfer.NewUploadManager()
@@ -226,18 +254,81 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 	return err
 }
 
+func (b *Bucket) uploadConditionally(ctx context.Context, r io.Reader, uploadRequest transfer.UploadRequest) error {
+	tmp, err := os.CreateTemp("", "thanos-oci-conditional-upload-*")
+	if err != nil {
+		return errors.Wrap(err, "create temporary file for conditional OCI upload")
+	}
+	defer func() { _ = tmp.Close() }()
+	defer func() { _ = os.Remove(tmp.Name()) }()
+
+	size, err := copyConditionalUpload(ctx, tmp, r, maxConditionalUploadSize)
+	if err != nil {
+		return err
+	}
+
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return errors.Wrap(err, "rewind temporary file for conditional OCI upload")
+	}
+
+	request := conditionalPutObjectRequest(uploadRequest, tmp, size)
+	_, err = b.client.PutObject(ctx, request)
+	return err
+}
+
+func copyConditionalUpload(ctx context.Context, dst io.Writer, src io.Reader, maxSize int64) (int64, error) {
+	size, err := io.Copy(dst, io.LimitReader(&contextReader{ctx: ctx, r: src}, maxSize+1))
+	if err != nil {
+		return size, errors.Wrap(err, "write object data for conditional OCI upload")
+	}
+	if size > maxSize {
+		return size, errConditionalUploadTooLarge
+	}
+	return size, nil
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r *contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func conditionalPutObjectRequest(uploadRequest transfer.UploadRequest, body io.ReadCloser, size int64) objectstorage.PutObjectRequest {
+	return objectstorage.PutObjectRequest{
+		NamespaceName:   uploadRequest.NamespaceName,
+		BucketName:      uploadRequest.BucketName,
+		ObjectName:      uploadRequest.ObjectName,
+		ContentLength:   &size,
+		PutObjectBody:   body,
+		IfMatch:         uploadRequest.IfMatch,
+		IfNoneMatch:     uploadRequest.IfNoneMatch,
+		ContentType:     uploadRequest.ContentType,
+		RequestMetadata: uploadRequest.RequestMetadata,
+	}
+}
+
 func (b *Bucket) SupportedObjectUploadOptions() []objstore.ObjectUploadOptionType {
-	return []objstore.ObjectUploadOptionType{objstore.ContentType}
+	return []objstore.ObjectUploadOptionType{
+		objstore.ContentType,
+		objstore.IfMatch,
+		objstore.IfNotExists,
+	}
 }
 
 // Exists checks if the given object exists in the bucket.
 func (b *Bucket) Exists(ctx context.Context, name string) (bool, error) {
-	_, err := getObject(ctx, *b, name, "")
+	_, err := headObject(ctx, *b, name)
 	if err != nil {
 		if b.IsObjNotFoundErr(err) {
 			return false, nil
 		}
-		return false, errors.Wrapf(err, "cannot get OCI object '%s'", name)
+		return false, errors.Wrapf(err, "cannot get OCI object attributes %q", name)
 	}
 	return true, nil
 }
@@ -276,15 +367,26 @@ func (b *Bucket) IsAccessDeniedErr(err error) bool {
 	return false
 }
 
-func (b *Bucket) IsConditionNotMetErr(_ error) bool { return false }
+func (b *Bucket) IsConditionNotMetErr(err error) bool {
+	if errors.Is(err, errConditionInvalid) {
+		return true
+	}
+
+	failure, ok := common.IsServiceError(err)
+	return ok && failure.GetHTTPStatusCode() == http.StatusPreconditionFailed
+}
 
 // ObjectSize returns the size of the specified object.
 func (b *Bucket) ObjectSize(ctx context.Context, name string) (uint64, error) {
-	response, err := getObject(ctx, *b, name, "")
+	response, err := headObject(ctx, *b, name)
 	if err != nil {
 		return 0, err
 	}
-	return uint64(*response.ContentLength), nil
+	size, err := contentLength(response, name)
+	if err != nil {
+		return 0, err
+	}
+	return uint64(size), nil
 }
 
 // Close closes bucket.
@@ -294,14 +396,11 @@ func (b *Bucket) Close() error {
 
 // Attributes returns information about the specified object.
 func (b *Bucket) Attributes(ctx context.Context, name string) (objstore.ObjectAttributes, error) {
-	response, err := getObject(ctx, *b, name, "")
+	response, err := headObject(ctx, *b, name)
 	if err != nil {
 		return objstore.ObjectAttributes{}, err
 	}
-	return objstore.ObjectAttributes{
-		Size:         *response.ContentLength,
-		LastModified: response.LastModified.Time,
-	}, nil
+	return attributesFromHeadObjectResponse(response, name)
 }
 
 // createBucket creates bucket.
@@ -368,6 +467,11 @@ func NewBucket(logger log.Logger, ociConfig []byte, wrapRoundtripper func(http.R
 		if err != nil {
 			return nil, errors.Wrapf(err, "unable to create OKE workload identity config provider")
 		}
+	case resourcePrincipalConfigProvider:
+		configurationProvider, err = newResourcePrincipalConfigurationProvider(config.Region)
+		if err != nil {
+			return nil, errors.Wrapf(err, "unable to create OCI resource principal config provider")
+		}
 	default:
 		return nil, fmt.Errorf("unsupported OCI provider: %s", provider)
 	}
@@ -392,10 +496,13 @@ func NewBucket(logger log.Logger, ociConfig []byte, wrapRoundtripper func(http.R
 
 	requestMetadata := getRequestMetadata(config.MaxRequestRetries, config.RequestRetryInterval)
 
-	level.Info(logger).Log("msg", "getting namespace, it might take some time")
-	namespace, err := getNamespace(client, requestMetadata)
-	if err != nil {
-		return nil, err
+	namespace := &config.Namespace
+	if config.Namespace == "" {
+		level.Info(logger).Log("msg", "getting namespace, it might take some time")
+		namespace, err = getNamespace(client, requestMetadata)
+		if err != nil {
+			return nil, err
+		}
 	}
 	level.Debug(logger).Log("msg", fmt.Sprintf("Oracle Cloud Infrastructure tenancy namespace: %s", *namespace))
 
@@ -444,4 +551,53 @@ func NewTestBucket(t testing.TB) (objstore.Bucket, func(), error) {
 		}
 		t.Logf("deleted temporary Oracle Cloud Infrastructure bucket '%s' for testing", bkt.name)
 	}, nil
+}
+
+func applyUploadConditions(req *transfer.UploadRequest, uploadOptions objstore.UploadObjectParams) error {
+	if uploadOptions.Condition != nil {
+		if uploadOptions.Condition.Type != objstore.ETag {
+			return errConditionInvalid
+		}
+		req.IfMatch = &uploadOptions.Condition.Value
+		return nil
+	}
+
+	if uploadOptions.IfNotExists {
+		req.IfNoneMatch = common.String("*")
+	}
+	return nil
+}
+
+func contentLength(response objectstorage.HeadObjectResponse, name string) (int64, error) {
+	if response.ContentLength == nil {
+		return 0, errors.Wrapf(errMissingContentLength, "object %q", name)
+	}
+	return *response.ContentLength, nil
+}
+
+func attributesFromHeadObjectResponse(response objectstorage.HeadObjectResponse, name string) (objstore.ObjectAttributes, error) {
+	size, err := contentLength(response, name)
+	if err != nil {
+		return objstore.ObjectAttributes{}, err
+	}
+	attrs := objstore.ObjectAttributes{}
+	attrs.Size = size
+	if response.LastModified != nil {
+		attrs.LastModified = response.LastModified.Time
+	}
+	if response.ETag != nil {
+		attrs.Version = &objstore.ObjectVersion{Type: objstore.ETag, Value: *response.ETag}
+	}
+	return attrs, nil
+}
+
+// newResourcePrincipalConfigurationProvider returns a resource principal provider (RPST version 2.2). The
+// OCI_RESOURCE_PRINCIPAL_VERSION, _RPST and _PRIVATE_PEM environment variables must be set; the RPST and
+// the PEM may be absolute file paths, in which case the token file is re-read as it is replaced. A non-empty
+// region overrides OCI_RESOURCE_PRINCIPAL_REGION, which is otherwise required.
+func newResourcePrincipalConfigurationProvider(region string) (common.ConfigurationProvider, error) {
+	if region != "" {
+		return auth.ResourcePrincipalConfigurationProviderForRegion(common.StringToRegion(region))
+	}
+	return auth.ResourcePrincipalConfigurationProvider()
 }
