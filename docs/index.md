@@ -50,3 +50,46 @@ with the `upstream_watch` input. Only `main` is watched; see Branches for the ot
 Rebase our commits onto the upstream `main` (`git fetch upstream && git rebase upstream/main`), push, and
 re-run the OCI tests. Then set `.fork-base` to the upstream commit you rebased onto, in the same PR, so the watch
 goes quiet.
+
+## Moving the consumer lines
+
+`loki-grafana-base` and `mimir-base` are not kept current by the watch. Each is the commit a consumer pins plus our
+OCI commits, so it moves when that consumer takes a new upstream release, and only then. The order is: the line
+first, then the consumer fork. The overview, with the other repos, is in the monitoring TechDocs page "Keeping the
+OCI forks current".
+
+1. Find the objstore commit the new upstream release pins.
+   - Loki: the `replace github.com/thanos-io/objstore => github.com/grafana/objstore <sha>` line in the new tag's
+     `go.mod`. The line is `loki-grafana-base`.
+   - Mimir: the `github.com/thanos-io/objstore` pseudo-version in the new tag's `go.mod` (the last 12 characters are
+     the commit). The line is `mimir-base`.
+
+   ```bash
+   git show <tag>:go.mod | grep objstore      # run in the consumer's clone, with its upstream remote fetched
+   ```
+
+2. If it is the commit the line already sits on, stop: nothing to do here.
+3. Otherwise, in this repo, rebase our commits (the ones on top of the old base) onto the new commit and push. These
+   branches carry no fork-only files and no CI, so push with `--force-with-lease`.
+
+   ```bash
+   git remote add grafana https://github.com/grafana/objstore.git   # once, for Loki's line
+   git fetch grafana && git fetch upstream                          # the remote the new base lives on
+   git checkout loki-grafana-base                                   # or mimir-base
+   git rebase --onto <new-base-sha> <old-base-sha> loki-grafana-base
+   go test ./providers/oci/ .
+   git push --force-with-lease origin loki-grafana-base
+   ```
+
+   The old base is `b5d3b766` for `loki-grafana-base` and `fb6fd3a5170a` for `mimir-base` until one moves; update the
+   sha in the Branches section above in the same change.
+4. In the consumer fork's rebase (its "Taking upstream" steps), set the `replace` to the new commit of this repo and
+   re-vendor:
+
+   ```bash
+   go mod edit -replace github.com/thanos-io/objstore=github.com/tnoff/objstore@<commit-of-the-line>
+   go mod tidy && go mod vendor
+   ```
+
+Nothing runs this for you, and it has not yet been done end to end: the first real Loki or Mimir release after this
+is written is the test, so correct this section then.
