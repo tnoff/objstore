@@ -1,7 +1,8 @@
 name: Scheduled
 
-# The weekly slot terraform derives for this repo (infra/repos.tf weekly_schedules: md5 of the name). A manual run
-# runs Renovate by default, since that is nearly always the reason to run it by hand.
+# Weekly Renovate, stale-branch cleanup and the upstream watch. The cron is the weekly slot terraform derives for this
+# repo (infra/repos.tf weekly_schedules: md5 of the name) and runs all three; a manual run does Renovate only by
+# default, since that is nearly always the reason to run it by hand, and the other two are opt-ins.
 
 on:
   schedule:
@@ -14,6 +15,10 @@ on:
         default: true
       branch_cleanup:
         description: 'Prune stale automation branches'
+        type: boolean
+        default: false
+      upstream_watch:
+        description: 'Check upstream for new commits'
         type: boolean
         default: false
 
@@ -39,3 +44,61 @@ jobs:
     with:
       age_days: 30
       dry_run: false
+
+  # Has thanos-io/objstore moved past the commit `main` is built on (.fork-base)? Upstream cuts no releases, so the
+  # unit is the commit. Failing the job pages Discord through notify-failure.yml, which is how a scheduled check
+  # reaches a human. The summary lists the files both sides changed, which is where the rebase conflicts will be
+  # (docs/index.md, "Taking upstream", has the steps).
+  #
+  # Only `main` is watched. `loki-grafana-base` and `mimir-base` are pinned to the commits Loki and Mimir pin, and
+  # move only when those forks take a new upstream release, which their own watches report.
+  upstream-watch:
+    name: Check upstream
+    if: github.event_name == 'schedule' || inputs.upstream_watch
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: thanos-io/objstore
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare with upstream's main
+        run: |
+          set -euo pipefail
+          base=$(tr -d '[:space:]' < .fork-base)
+          if ! printf '%s' "${base}" | grep -qE '^[0-9a-f]{40}$'; then
+            echo "::error::.fork-base must be a full upstream commit sha, got '${base}'"
+            exit 1
+          fi
+          head=$(gh api "repos/${UPSTREAM}/commits/main" --jq .sha)
+          commits=$(gh api "repos/${UPSTREAM}/compare/${base}...${head}" --jq .ahead_by)
+          {
+            echo "### Upstream watch"
+            echo "- fork based on \`${base:0:12}\`"
+            echo "- upstream main: \`${head:0:12}\` (${commits} commit(s) ahead)"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [ "${commits}" -eq 0 ]; then
+            echo "- up to date with upstream's main" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          # Files each side changed relative to the shared base. Our side is compared across forks (owner:branch), so
+          # no clone of upstream is needed.
+          upstream_files=$(gh api --paginate "repos/${UPSTREAM}/compare/${base}...${head}?per_page=100" --jq '.files[].filename' | sort -u)
+          our_files=$(gh api --paginate "repos/${UPSTREAM}/compare/${base}...${GITHUB_REPOSITORY_OWNER}:main?per_page=100" --jq '.files[].filename' | sort -u)
+          overlap=$(comm -12 <(printf '%s\n' "${upstream_files}") <(printf '%s\n' "${our_files}") || true)
+          {
+            echo "- files changed on both sides (expect conflicts here):"
+            if [ -n "${overlap}" ]; then
+              printf '%s\n' "${overlap}" | head -40 | sed 's/^/  - `/; s/$/`/'
+            else
+              echo "  - none"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "::error::Upstream main is ${commits} commit(s) ahead of ${base:0:12}. See docs/index.md ('Taking upstream')."
+          exit 1
